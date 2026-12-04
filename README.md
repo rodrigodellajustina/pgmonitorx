@@ -1,6 +1,5 @@
 # pgmonitorx 1.1
-Monitor com auto-resolver opcional para Linux Debian/Ubuntu e PostgreSQL 17. Configurado inicialmente para Novavia (127.0.0.1:8745, ssplus).
-
+Monitor com auto-resolver opcional para Linux Debian/Ubuntu e PostgreSQL 17 ou superior. Configurado inicialmente
 ## Instalar
 ```bash
 sudo apt-get install -y unzip postgresql-client procps util-linux sysstat
