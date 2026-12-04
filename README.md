@@ -26,7 +26,7 @@ Ajuste os argumentos se mudar a configuracao.
 
 ## Migrar do monitor anterior
 ```bash
-pgrep -af monitor_novavia
+pgrep -af monitor_
 ```
 Identifique e encerre SOMENTE o PID do shell antigo (`kill PID`); nao encerre processos postgres. Caso exista unidade systemd antiga, desabilite-a explicitamente. Os logs antigos permanecem intactos. Os monitores usam diretorios e locks diferentes.
 
