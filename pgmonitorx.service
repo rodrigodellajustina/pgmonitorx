@@ -1,0 +1,21 @@
+[Unit]
+Description=pgmonitorx - Monitor PostgreSQL e Linux
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/opt/pgmonitorx/pgmonitorx.sh
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
