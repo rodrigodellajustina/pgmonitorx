@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# pgmonitorx 1.1 - Debian/Linux e PostgreSQL 17; auto-resolver opt-in
+# pgmonitorx 1.2 - Debian/Linux e PostgreSQL 17; auto-resolver opt-in; ship S3 opcional
 set -u
 umask 077
 export LC_ALL=C
 # Configuracao usada tambem na execucao manual.
 if [[ -r /etc/pgmonitorx/pgmonitorx.conf ]]; then
   set -a
+  # shellcheck disable=SC1091
   source /etc/pgmonitorx/pgmonitorx.conf
   set +a
 fi
@@ -23,7 +24,24 @@ LOCK_MIN_WAITERS="${LOCK_MIN_WAITERS:-3}"
 LOCK_MIN_MINUTES="${LOCK_MIN_MINUTES:-5}"
 LOCK_BLOCKER_USER="${LOCK_BLOCKER_USER:-ssplus}"
 LOCK_ALLOW_ACTIVE="${LOCK_ALLOW_ACTIVE:-0}"
+SHIP_ENABLED="${SHIP_ENABLED:-0}"
+SHIP_INTERVAL_MINUTES="${SHIP_INTERVAL_MINUTES:-15}"
+SHIP_BACKEND="${SHIP_BACKEND:-s3}"
+SHIP_S3_BUCKET="${SHIP_S3_BUCKET:-}"
+SHIP_S3_PREFIX="${SHIP_S3_PREFIX:-pgmonitorx/}"
+SHIP_S3_REGION="${SHIP_S3_REGION:-us-east-1}"
+SHIP_S3_ENDPOINT="${SHIP_S3_ENDPOINT:-}"
+SHIP_S3_CREDENTIALS="${SHIP_S3_CREDENTIALS:-/etc/pgmonitorx/s3.env}"
+SHIP_TIMEOUT_SECONDS="${SHIP_TIMEOUT_SECONDS:-60}"
+SHIP_COMPRESS="${SHIP_COMPRESS:-1}"
+SHIP_DRY_RUN="${SHIP_DRY_RUN:-0}"
 [[ "$AUTO_TERMINATE_LOCKS" =~ ^[01]$ && "$LOCK_ALLOW_ACTIVE" =~ ^[01]$ && "$LOCK_MIN_WAITERS" =~ ^[1-9][0-9]{0,3}$ && "$LOCK_MIN_MINUTES" =~ ^[1-9][0-9]{0,3}$ && -n "$LOCK_BLOCKER_USER" ]] || { echo 'Configuracao do auto-resolver invalida'; exit 1; }
+[[ "$SHIP_ENABLED" =~ ^[01]$ && "$SHIP_COMPRESS" =~ ^[01]$ && "$SHIP_DRY_RUN" =~ ^[01]$ ]] || { echo 'SHIP_ENABLED, SHIP_COMPRESS e SHIP_DRY_RUN devem ser 0 ou 1'; exit 1; }
+[[ "$SHIP_INTERVAL_MINUTES" =~ ^[1-9][0-9]{0,4}$ && "$SHIP_TIMEOUT_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]] || { echo 'SHIP_INTERVAL_MINUTES e SHIP_TIMEOUT_SECONDS devem ser inteiros positivos'; exit 1; }
+[[ "$SHIP_BACKEND" == s3 ]] || { echo 'SHIP_BACKEND suportado: s3'; exit 1; }
+if [[ "$SHIP_ENABLED" == 1 ]]; then
+  [[ -n "$SHIP_S3_BUCKET" ]] || { echo 'SHIP_ENABLED=1 exige SHIP_S3_BUCKET'; exit 1; }
+fi
 
 [[ "$INTERVAL" =~ ^[1-9][0-9]*$ && "$RETENTION" =~ ^[1-9][0-9]*$ && "$MEMORY_TOP" =~ ^[1-9][0-9]*$ ]] || { echo 'INTERVAL, RETENTION e MEMORY_TOP devem ser inteiros positivos'; exit 1; }
 mkdir -p "$LOG_DIR" || exit 1
@@ -33,9 +51,106 @@ flock -n 9 || { echo 'Monitor ja esta em execucao'; exit 1; }
 trap 'exit 0' TERM INT
 export PGAPPNAME=pgmonitorx
 export PGOPTIONS='-c statement_timeout=5000 -c lock_timeout=1000 -c default_transaction_read_only=on'
+SHIP_STATE="$LOG_DIR/.ship_state"
 section() { printf '\n--- %s ---\n' "$1"; }
 sql() { timeout -k 2s 12s psql -X -w -P pager=off -v ON_ERROR_STOP=1 -c "$1" 2>&1 || echo '[Consulta indisponivel ou timeout]'; }
 sql_expanded() { timeout -k 2s 12s psql -X -w -x -P pager=off -v ON_ERROR_STOP=1 -c "$1" 2>&1 || echo '[Consulta indisponivel ou timeout]'; }
+ship_log() {
+  local msg="$1" actions
+  actions="$LOG_DIR/actions-$(date +%F).log"
+  printf '%s SHIP %s\n' "$(date -Is)" "$msg" | tee -a "$actions" >/dev/null
+  printf '%s SHIP %s\n' "$(date -Is)" "$msg"
+}
+# Envio opcional para S3. Nunca interrompe a coleta; --once sempre tenta se habilitado.
+maybe_ship_logs() {
+  local force="${1:-0}" now last_ship due_epoch src_log host stamp key tmp_payload ext aws_args rc size
+  [[ "$SHIP_ENABLED" == 1 ]] || return 0
+  now=$(date +%s)
+  last_ship=0
+  if [[ -r "$SHIP_STATE" ]]; then
+    read -r last_ship <"$SHIP_STATE" || last_ship=0
+    [[ "$last_ship" =~ ^[0-9]+$ ]] || last_ship=0
+  fi
+  due_epoch=$((last_ship + SHIP_INTERVAL_MINUTES * 60))
+  if [[ "$force" != 1 && "$now" -lt "$due_epoch" ]]; then
+    return 0
+  fi
+  src_log="$LOG_DIR/snapshot-$(date +%F).log"
+  # Marca tentativa (sucesso ou falha) para respeitar o intervalo e evitar spam.
+  mark_ship_attempt() { printf '%s\n' "$now" >"$SHIP_STATE" || true; }
+  if [[ ! -s "$src_log" ]]; then
+    ship_log "SKIP motivo=arquivo_vazio path=$src_log"
+    mark_ship_attempt
+    return 0
+  fi
+  host=$(hostname -s 2>/dev/null || hostname)
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  # Normaliza prefixo com barra final unica.
+  local prefix="$SHIP_S3_PREFIX"
+  [[ "$prefix" == */ ]] || prefix="${prefix}/"
+  [[ "$prefix" == /* ]] && prefix="${prefix#/}"
+  ext=log
+  tmp_payload=""
+  if [[ "$SHIP_COMPRESS" == 1 ]]; then
+    if ! command -v gzip >/dev/null; then
+      ship_log "ERROR motivo=gzip_ausente"
+      mark_ship_attempt
+      return 0
+    fi
+    tmp_payload=$(mktemp "$LOG_DIR/.ship.XXXXXX") || {
+      ship_log "ERROR motivo=mktemp"
+      mark_ship_attempt
+      return 0
+    }
+    if ! gzip -c -- "$src_log" >"$tmp_payload"; then
+      rm -f -- "$tmp_payload"
+      ship_log "ERROR motivo=compressao"
+      mark_ship_attempt
+      return 0
+    fi
+    ext=log.gz
+  else
+    tmp_payload=$src_log
+  fi
+  size=$(wc -c <"$tmp_payload" | tr -d ' ')
+  key="${prefix}${host}/$(date +%Y/%m/%d)/snapshot-${host}-${stamp}.${ext}"
+  if [[ "$SHIP_DRY_RUN" == 1 ]]; then
+    ship_log "DRY_RUN backend=s3 bucket=$SHIP_S3_BUCKET key=s3://${SHIP_S3_BUCKET}/${key} bytes=$size region=$SHIP_S3_REGION endpoint=${SHIP_S3_ENDPOINT:-aws}"
+    [[ "$SHIP_COMPRESS" == 1 ]] && rm -f -- "$tmp_payload"
+    mark_ship_attempt
+    return 0
+  fi
+  if ! command -v aws >/dev/null; then
+    [[ "$SHIP_COMPRESS" == 1 ]] && rm -f -- "$tmp_payload"
+    ship_log "ERROR motivo=aws_cli_ausente"
+    mark_ship_attempt
+    return 0
+  fi
+  if [[ -r "$SHIP_S3_CREDENTIALS" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$SHIP_S3_CREDENTIALS"
+    set +a
+  elif [[ -z "${AWS_ACCESS_KEY_ID:-}" && -z "${AWS_ROLE_ARN:-}" && -z "${AWS_CONTAINER_CREDENTIALS_RELATIVE_URI:-}" && -z "${AWS_WEB_IDENTITY_TOKEN_FILE:-}" ]]; then
+    # Sem arquivo e sem credencial de instancia/role tipica: aviso, ainda tenta (IAM role EC2).
+    ship_log "WARN motivo=credenciais_arquivo_ausente path=$SHIP_S3_CREDENTIALS (tentando IAM/ambiente)"
+  fi
+  aws_args=(s3 cp --only-show-errors --region "$SHIP_S3_REGION")
+  if [[ -n "$SHIP_S3_ENDPOINT" ]]; then
+    aws_args+=(--endpoint-url "$SHIP_S3_ENDPOINT")
+  fi
+  ship_log "ATTEMPT backend=s3 bucket=$SHIP_S3_BUCKET key=$key bytes=$size"
+  if timeout -k 5s "${SHIP_TIMEOUT_SECONDS}s" aws "${aws_args[@]}" -- "$tmp_payload" "s3://${SHIP_S3_BUCKET}/${key}"; then
+    ship_log "OK backend=s3 bucket=$SHIP_S3_BUCKET key=$key bytes=$size"
+    rc=0
+  else
+    rc=$?
+    ship_log "ERROR motivo=upload_falhou rc=$rc bucket=$SHIP_S3_BUCKET key=$key"
+  fi
+  mark_ship_attempt
+  [[ "$SHIP_COMPRESS" == 1 ]] && rm -f -- "$tmp_payload"
+  return 0
+}
 locks() {
   local blocked_sql="a.query" blocker_sql="b.query"
   if [[ "$LOG_LOCK_QUERIES" != 1 ]]; then blocked_sql="'[oculto]'::text"; blocker_sql="'[oculto]'::text"; fi
@@ -177,8 +292,12 @@ while :; do
     printf '\n========== FIM %s ==========\n' "$(date -Is)"
   } >>"$log" 2>&1 || { echo "Falha ao gravar $log" >&2; exit 1; }
   last_epoch=$start
-  find "$LOG_DIR" -maxdepth 1 -type f -name 'snapshot-????-??-??.log' -mtime "+$RETENTION" -delete
-  [[ "${1:-}" == --once ]] && exit 0
+  find "$LOG_DIR" -maxdepth 1 -type f \( -name 'snapshot-????-??-??.log' -o -name 'actions-????-??-??.log' \) -mtime "+$RETENTION" -delete
+  if [[ "${1:-}" == --once ]]; then
+    maybe_ship_logs 1 || true
+    exit 0
+  fi
+  maybe_ship_logs 0 || true
   elapsed=$(($(date +%s)-start)); delay=$((INTERVAL-elapsed)); ((delay>0)) || delay=1
   sleep "$delay" & wait $!
 done

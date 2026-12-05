@@ -24,6 +24,13 @@ if [[ ! -e /etc/pgmonitorx/pgpass ]]; then
   install -m 600 /dev/null /etc/pgmonitorx/pgpass
  fi
 fi
+if [[ -f s3.env.example ]]; then
+ install -m 600 s3.env.example /etc/pgmonitorx/s3.env.example
+fi
+if [[ ! -e /etc/pgmonitorx/s3.env ]]; then
+ install -m 600 /dev/null /etc/pgmonitorx/s3.env
+fi
 systemctl daemon-reload
 echo 'Instalado. Revise /etc/pgmonitorx/pgmonitorx.conf e pgpass.'
+echo 'Ship S3: preencha /etc/pgmonitorx/s3.env (veja s3.env.example) e SHIP_* no conf se desejar.'
 echo 'Pare apenas o monitor antigo, teste --once e habilite pgmonitorx conforme README.md.'
