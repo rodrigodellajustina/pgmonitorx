@@ -135,17 +135,19 @@ SHIP_DRY_RUN=1
 
 Comece sempre com `SHIP_DRY_RUN=1`. Ajuste `SHIP_S3_REGION` se o bucket não for `sa-east-1`. `SHIP_S3_ENDPOINT` vazio = AWS; preencha para MinIO/S3-compatível.
 
-Objeto gerado:
+Objeto gerado (chave **fixixa** sob o prefixo — cada envio **substitui** o mais atual; sem hostname e sem pastas de data):
 
 ```text
-s3://BUCKET/PREFIX/HOSTNAME/YYYY/MM/DD/snapshot-HOSTNAME-TIMESTAMP.log.gz
+s3://BUCKET/PREFIX/snapshot.log.gz
 ```
 
-Exemplo:
+Exemplo com `SHIP_S3_PREFIX=log-postgres/novavia/`:
 
 ```text
-s3://gp-zammad/log-postgres/novavia/SRV-DB05/2026/12/05/snapshot-SRV-DB05-20261205T031500Z.log.gz
+s3://gp-zammad/log-postgres/novavia/snapshot.log.gz
 ```
+
+Objetos antigos (com hostname ou `YYYY/MM/DD/`) de versões anteriores do ship podem ser apagados manualmente no bucket; o monitor não os remove.
 
 ### Parâmetros SHIP_*
 

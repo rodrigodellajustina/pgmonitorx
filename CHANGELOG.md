@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.2.1 — ship S3 sobrescreve objeto fixo
+- Chave S3 fixa `PREFIX/snapshot.log.gz` (só prefixo + arquivo; substitui o mais atual; sem hostname nem pastas por data).
+
 ## 1.2.0 — ship S3 opcional
 - Envio periódico do snapshot do dia para bucket S3 (ou endpoint compatível), desligado por padrão.
 - Credenciais em `/etc/pgmonitorx/s3.env` (600); intervalo, bucket, prefixo, região e endpoint configuráveis.

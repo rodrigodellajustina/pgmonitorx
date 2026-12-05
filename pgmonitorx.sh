@@ -63,7 +63,7 @@ ship_log() {
 }
 # Envio opcional para S3. Nunca interrompe a coleta; --once sempre tenta se habilitado.
 maybe_ship_logs() {
-  local force="${1:-0}" now last_ship due_epoch src_log host stamp key tmp_payload ext aws_args rc size
+  local force="${1:-0}" now last_ship due_epoch src_log key tmp_payload ext aws_args rc size
   [[ "$SHIP_ENABLED" == 1 ]] || return 0
   now=$(date +%s)
   last_ship=0
@@ -83,8 +83,6 @@ maybe_ship_logs() {
     mark_ship_attempt
     return 0
   fi
-  host=$(hostname -s 2>/dev/null || hostname)
-  stamp=$(date -u +%Y%m%dT%H%M%SZ)
   # Normaliza prefixo com barra final unica.
   local prefix="$SHIP_S3_PREFIX"
   [[ "$prefix" == */ ]] || prefix="${prefix}/"
@@ -113,7 +111,8 @@ maybe_ship_logs() {
     tmp_payload=$src_log
   fi
   size=$(wc -c <"$tmp_payload" | tr -d ' ')
-  key="${prefix}${host}/$(date +%Y/%m/%d)/snapshot-${host}-${stamp}.${ext}"
+  # Chave fixa sob o prefixo: sobrescreve o mais atual (sem hostname nem pastas de data).
+  key="${prefix}snapshot.${ext}"
   if [[ "$SHIP_DRY_RUN" == 1 ]]; then
     ship_log "DRY_RUN backend=s3 bucket=$SHIP_S3_BUCKET key=s3://${SHIP_S3_BUCKET}/${key} bytes=$size region=$SHIP_S3_REGION endpoint=${SHIP_S3_ENDPOINT:-aws}"
     [[ "$SHIP_COMPRESS" == 1 ]] && rm -f -- "$tmp_payload"
